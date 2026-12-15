@@ -1,5 +1,9 @@
 import type { z } from 'zod'
 
+export function isUnavailableStatus(status: number): boolean {
+  return status === 0 || status === 502 || status === 503 || status === 504
+}
+
 export class ApiError extends Error {
   readonly status: number
   readonly code: string

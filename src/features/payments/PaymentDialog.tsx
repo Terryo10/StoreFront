@@ -15,6 +15,7 @@ import { cartTotals } from '@/features/sale/cart-math'
 import { completeSale, shiftRates, type Actor } from '@/features/sale/sale-service'
 import { dueIn, METHOD_LABELS, summarisePayments, toTenderLine, validateTender, type TenderLine } from './payment-math'
 
+const PAYMENT_METHODS: PaymentMethod[] = ['cash', 'card', 'mobile_money']
 const METHOD_ICON: Record<PaymentMethod, typeof Banknote> = { cash: Banknote, card: CreditCard, mobile_money: Smartphone }
 const QUICK_NOTES: Record<CurrencyCode, string[]> = { USD: ['1', '5', '10', '20', '50', '100'], ZWG: ['20', '50', '100', '200', '500', '1000'] }
 
@@ -24,6 +25,7 @@ export function PaymentDialog({
   shift,
   cashier,
   currencies,
+  cashOnly,
   beforeCommit,
   onClose,
   onCompleted,
@@ -33,9 +35,10 @@ export function PaymentDialog({
   shift: Shift
   cashier: Actor
   currencies: CurrencyCode[]
+  cashOnly: boolean
   beforeCommit: () => Promise<void>
   onClose: () => void
-  onCompleted: (sale: Sale) => void
+  onCompleted: (sale: Sale, cash: boolean) => void
 }) {
   const amountRef = useRef<HTMLInputElement>(null)
   const committing = useRef(false)
@@ -70,8 +73,10 @@ export function PaymentDialog({
   useHotkeys(
     {
       F2: () => (setMethod('cash'), focusAmount()),
-      F3: () => (setMethod('card'), focusAmount()),
-      F4: () => (setMethod('mobile_money'), focusAmount()),
+      ...(!cashOnly && {
+        F3: () => (setMethod('card'), focusAmount()),
+        F4: () => (setMethod('mobile_money'), focusAmount()),
+      }),
       F5: () => {
         const i = currencies.indexOf(currency)
         setCurrency(currencies[(i + 1) % currencies.length])
@@ -89,9 +94,10 @@ export function PaymentDialog({
     setBusy(true)
     setError(null)
     try {
+      if (cashOnly && lines.some((line) => line.method !== 'cash')) throw new Error('Cash is the only tender available offline.')
       await beforeCommit()
       const sale = await completeSale({ cart, tenders: lines, shiftId: shift.id, cashier })
-      onCompleted(sale)
+      onCompleted(sale, lines.some((line) => line.method === 'cash'))
     } catch (err) {
       committing.current = false
       setError(`The sale was not saved: ${errorMessage(err)}`)
@@ -139,8 +145,13 @@ export function PaymentDialog({
     <Dialog open={open} onOpenChange={(o) => !o && !busy && onClose()} title="Take payment" width="lg" initialFocus={amountRef}>
       <form onSubmit={onSubmit} noValidate className="grid gap-6 md:grid-cols-[1fr_300px]">
         <div className="space-y-4">
+          {cashOnly && (
+            <Notice tone="warn" title="Offline payment · cash only">
+              Prices come from this till’s last catalogue download. The receipt will be saved here and sync when the server is back.
+            </Notice>
+          )}
           <div className="grid grid-cols-3 gap-2" role="radiogroup" aria-label="Payment method">
-            {(['cash', 'card', 'mobile_money'] as PaymentMethod[]).map((m, i) => {
+            {(cashOnly ? PAYMENT_METHODS.slice(0, 1) : PAYMENT_METHODS).map((m, i) => {
               const Icon = METHOD_ICON[m]
               return (
                 <button

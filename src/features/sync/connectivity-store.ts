@@ -1,6 +1,6 @@
 import { create } from 'zustand'
 import { probeServer } from '@/api'
-import { getSyncSnapshot, isSyncRunning, subscribeSyncEngine, syncNow, type SyncRunResult, type SyncSnapshot } from '@/services/sync-engine'
+import { getSyncSnapshot, isSyncRunning, refreshSaleReviews, subscribeSyncEngine, syncNow, type SyncRunResult, type SyncSnapshot } from '@/services/sync-engine'
 
 export type Reachability = 'checking' | 'online' | 'offline'
 
@@ -40,6 +40,7 @@ export const useConnectivity = create<ConnectivityState>((set, get) => ({
     const reachable = await get().probe()
     if (!reachable && !manual) return null
     const result = await syncNow({ manual })
+    if (reachable && !result.error) void refreshSaleReviews().catch(() => undefined)
     set({ lastRun: result })
     await get().refresh()
     return result

@@ -1,9 +1,10 @@
+import { liveBuild } from '@/lib/live-build'
 import { db } from '@/db/schema'
-import type { Payment, PrinterSettings, Sale, SaleLine } from '@/db/types'
+import type { Payment, PrinterSettings, Sale, SaleLine, WindowsPrintJob } from '@/db/types'
 import { formatAmount } from '@/lib/currency'
 import { track } from '@/lib/telemetry'
 import { getBridge, type PrinterTarget, type PrintResult } from './bridge'
-import { drawerKickBytes, EscPos } from './escpos'
+import { EscPos } from './escpos'
 import { buildReceiptModel, type ReceiptModel } from './receipt-model'
 
 export interface ReceiptData {
@@ -83,7 +84,7 @@ export function rowsToText(rows: ReceiptRow[], width: number): string[] {
   return out
 }
 
-export function receiptBytes(data: ReceiptData, width: number, openDrawer: boolean): number[] {
+export function receiptBytes(data: ReceiptData, width: number): number[] {
   const p = new EscPos(width)
   for (const r of receiptRows(data)) {
     if (r.kind === 'rule') p.rule()
@@ -92,7 +93,6 @@ export function receiptBytes(data: ReceiptData, width: number, openDrawer: boole
     else p.align('left').bold(!!r.strong).pair(r.left, r.right).bold(false)
   }
   p.feed(4).cut()
-  if (openDrawer) p.raw(...drawerKickBytes())
   return p.toArray()
 }
 
@@ -104,49 +104,78 @@ export async function loadReceiptData(saleId: string, reprint = false): Promise<
 }
 
 function target(settings: PrinterSettings): PrinterTarget {
-  return { kind: settings.kind, host: settings.host, port: settings.port, devicePath: settings.devicePath }
+  if (settings.kind === 'system') throw new Error('A raw printer connection is required')
+  return {
+    kind: settings.kind,
+    host: settings.host,
+    port: settings.port,
+    devicePath: settings.devicePath,
+    queueName: settings.queueName,
+    checkPaper: settings.checkPaper,
+  }
 }
 
 /** Last receipt sent to the mock printer, for the on-screen debug view. */
 export let lastMockPrint: string[] = []
 
-async function send(settings: PrinterSettings, bytes: number[], textPreview: string[]): Promise<PrintResult> {
+export async function sendPrinterJob(settings: PrinterSettings, bytes: number[], textPreview: string[], previous?: WindowsPrintJob): Promise<PrintResult> {
+  if (settings.kind === 'system') {
+    return getBridge()?.printer.printSystem(textPreview.join('\n'), settings.queueName) ?? { ok: false, error: 'System printing requires the desktop app' }
+  }
+  if (liveBuild && (settings.kind === 'mock' || !getBridge())) return { ok: false, error: 'Configure a physical printer in the desktop app' }
   if (settings.kind === 'mock' || !getBridge()) {
     await new Promise((r) => setTimeout(r, 150))
     if (settings.mockFailure) return { ok: false, error: 'Mock printer: paper out' }
     lastMockPrint = textPreview
     return { ok: true, detail: getBridge() ? 'Mock printer (Electron)' : 'Mock printer (browser has no printer access)' }
   }
-  return getBridge()!.printer.printRaw(target(settings), bytes)
+  return getBridge()!.printer.printRaw(target(settings), bytes, previous)
 }
 
-/**
- * Prints a committed sale. Printing never creates, edits or re-commits the sale itself;
- * it only records the print outcome, so a failure cannot lose or duplicate a sale.
- */
-export async function printReceipt(saleId: string, { reprint = false, openDrawer = false } = {}): Promise<PrintResult> {
-  const settings = await db.settings.get('app')
-  const data = await loadReceiptData(saleId, reprint)
+const printing = new Map<string, Promise<PrintResult>>()
+
+export function isReceiptCopy(sale: Sale): boolean {
+  return sale.printStatus !== 'not_printed' || sale.printCount > 0
+}
+
+/** Print recovery operates on the existing sale and never creates an outbox event. */
+export function printReceipt(saleId: string, { reprint = false } = {}): Promise<PrintResult> {
+  const active = printing.get(saleId)
+  if (active) return active
+  const job = submitReceipt(saleId, reprint).finally(() => printing.delete(saleId))
+  printing.set(saleId, job)
+  return job
+}
+
+async function submitReceipt(saleId: string, reprint: boolean): Promise<PrintResult> {
+  const [settings, data] = await Promise.all([db.settings.get('app'), loadReceiptData(saleId)])
   if (!settings || !data) return { ok: false, error: 'Receipt not found' }
+  data.reprint = reprint || isReceiptCopy(data.sale)
   const width = settings.printer.widthChars
+  await db.sales.update(saleId, { printStatus: 'printing', lastPrintError: null })
+
   let result: PrintResult
   try {
-    result = await send(settings.printer, receiptBytes(data, width, openDrawer), rowsToText(receiptRows(data), width))
+    result = await sendPrinterJob(settings.printer, receiptBytes(data, width), rowsToText(receiptRows(data), width), data.sale.lastWindowsPrintJob)
   } catch (err) {
     result = { ok: false, error: err instanceof Error ? err.message : 'Printer error' }
   }
+
   await db.sales.update(saleId, {
-    printStatus: result.ok ? 'printed' : data.sale.printCount > 0 ? 'printed' : 'failed',
+    printStatus: result.ok ? (result.submitted ? 'submitted' : 'printed') : 'failed',
     printCount: data.sale.printCount + (result.ok ? 1 : 0),
     lastPrintError: result.ok ? null : (result.error ?? 'Printer error'),
+    lastWindowsPrintJob: result.job ?? (result.ok ? undefined : data.sale.lastWindowsPrintJob),
   })
-  track(result.ok ? 'printer.printed' : 'printer.failed', { saleId, reprint, error: result.error }, result.ok ? 'info' : 'warn')
-  return result
+  track(result.ok ? 'printer.submitted' : 'printer.failed', { saleId, reprint: data.reprint, error: result.error }, result.ok ? 'info' : 'warn')
+  return { ...result, reprint: data.reprint }
 }
 
 export async function openCashDrawer(): Promise<PrintResult> {
   const settings = await db.settings.get('app')
   if (!settings) return { ok: false, error: 'Settings missing' }
+  if (settings.printer.kind === 'system') return { ok: false, error: 'Select Windows receipt printer or an ESC/POS connection in Settings to use the cash drawer.' }
+  if (liveBuild && (settings.printer.kind === 'mock' || !getBridge())) return { ok: false, error: 'Configure a physical printer in the desktop app' }
   if (settings.printer.kind === 'mock' || !getBridge()) {
     if (settings.printer.mockFailure) return { ok: false, error: 'Mock printer: offline' }
     return { ok: true, detail: 'Mock drawer opened' }

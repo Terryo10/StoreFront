@@ -1,4 +1,6 @@
-import { beforeEach, describe, expect, it } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { configureApi, getApiConfig } from '@/api'
+import type { SyncPushRequest } from '@/api/types'
 import { db } from '@/db/schema'
 import { mockDeliveredCount, mockPushCallCount, setMockFault } from '@/api/mock'
 import { openTestShift, resetDb, sellCash } from '@/test/fixtures'
@@ -127,6 +129,38 @@ describe('sync engine', () => {
     setMockFault('none')
     const auto = await syncNow()
     expect(auto.stoppedReason).toBe('nothing_due')
+  })
+
+  it('holds later live sales behind an earlier event in backoff and recovers legacy sequence conflicts', async () => {
+    const shift = await openTestShift()
+    const sale = await sellCash(shift.id, [[1]], '20')
+    const open = await db.outbox.where('type').equals('shift.opened').first()
+    await db.outbox.update(open!.id, { nextAttemptAt: new Date(Date.now() + 60_000).toISOString() })
+    const blockedSale = await sellCash(shift.id, [[2]], '20')
+    await db.outbox.update(blockedSale.outboxEventId, {
+      status: 'conflict', lastErrorCode: 'conflict', lastError: 'Sync the earlier events for this till first.',
+    })
+
+    const previous = getApiConfig()
+    const fetch = vi.fn(async (_input: string, request: RequestInit) => {
+      const batch = JSON.parse(String(request.body)) as SyncPushRequest
+      return Response.json({ results: batch.events.map((event) => ({ event_id: event.event_id, status: 'acknowledged' })) })
+    })
+    vi.stubGlobal('fetch', fetch)
+    configureApi({ mode: 'live', baseUrl: 'https://storefront.test' })
+    try {
+      expect((await syncNow()).attempted).toBe(0)
+      expect(fetch).not.toHaveBeenCalled()
+      expect((await syncNow({ manual: true })).acknowledged).toBe(3)
+      const sentIds = fetch.mock.calls.map(([, request]) => {
+        const sent = JSON.parse(String(request.body)) as SyncPushRequest
+        return sent.events.map((event) => event.event_id)
+      })
+      expect(sentIds).toEqual([[open!.id, sale.outboxEventId], [blockedSale.outboxEventId]])
+    } finally {
+      vi.unstubAllGlobals()
+      configureApi(previous)
+    }
   })
 
   it('recovers events left mid-send by a crash', async () => {

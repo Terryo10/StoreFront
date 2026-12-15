@@ -1,3 +1,4 @@
+import { liveBuild } from '@/lib/live-build'
 import { ApiError, fetchAllProducts, getApiConfig, lookupBarcodeRemote, pullChanges } from '@/api'
 import type { ApiProduct } from '@/api/types'
 import { db, DEFAULT_PRICE_LIST } from '@/db/schema'
@@ -111,15 +112,18 @@ export async function refreshCatalogue(onProgress?: (msg: string) => void): Prom
   }
 
   try {
-    const pull = await pullChanges(null)
-    if (pull.available) {
-      await upsertProducts(pull.products)
-      await db.syncMetadata.update('device', { lastPullAttemptAt: now, pullAvailable: true, lastPullDetail: `Pulled ${pull.products.length} changes`, catalogueUpdatedAt: now, catalogueSource: 'server' })
-      return { ok: true, message: `Pulled ${pull.products.length} product changes`, count: pull.products.length }
-    }
-    await db.syncMetadata.update('device', { lastPullAttemptAt: now, pullAvailable: false, lastPullDetail: pull.reason })
+    if (!liveBuild) {
+      const pull = await pullChanges(null)
+      if (pull.available) {
+        await upsertProducts(pull.products)
+        await db.syncMetadata.update('device', { lastPullAttemptAt: now, pullAvailable: true, lastPullDetail: `Pulled ${pull.products.length} changes`, catalogueUpdatedAt: now, catalogueSource: 'server' })
+        return { ok: true, message: `Pulled ${pull.products.length} product changes`, count: pull.products.length }
+      }
+      await db.syncMetadata.update('device', { lastPullAttemptAt: now, pullAvailable: false, lastPullDetail: pull.reason })
 
-    onProgress?.('Sync pull unavailable; downloading full product list…')
+    }
+
+    onProgress?.('Downloading the product catalogue…')
     const all = await fetchAllProducts((page, last) => onProgress?.(`Downloading products, page ${page} of ${last}`))
     const mapped = all.map((p) => mapApiProduct(p, now))
     await db.transaction('rw', [db.products, db.barcodes, db.priceLists, db.syncMetadata], async () => {

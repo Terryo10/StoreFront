@@ -1,3 +1,4 @@
+import { liveBuild } from '@/lib/live-build'
 import { useState } from 'react'
 import { NavLink, Outlet, useNavigate } from 'react-router-dom'
 import { CloudOff, LogOut, RefreshCw, Server, Wifi } from 'lucide-react'
@@ -30,9 +31,9 @@ export function TillLayout() {
   const counts = can(session.role, 'count.perform')
   const nav = [
     sells && { to: '/sale', label: 'Sale', key: '1' },
-    sells && { to: '/returns', label: 'Returns', key: '2' },
+    !liveBuild && sells && { to: '/returns', label: 'Returns', key: '2' },
     sells && { to: '/history', label: 'History', key: '3' },
-    counts && { to: '/count', label: 'Stock count', key: '4' },
+    !liveBuild && counts && { to: '/count', label: 'Stock count', key: '4' },
     { to: '/sync', label: 'Sync', key: '5' },
     { to: '/settings', label: 'Settings', key: '6' },
   ].filter(Boolean) as Array<{ to: string; label: string; key: string }>

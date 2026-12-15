@@ -28,11 +28,11 @@ export function HistoryPage() {
 
   const filtered = useMemo(() => {
     const q = query.trim().toUpperCase()
-    const problems: SyncState[] = ['rejected', 'conflict']
+    const problems: SyncState[] = ['review', 'rejected', 'conflict']
     return (sales ?? []).filter((s) => {
       if (q && !s.receiptNumber.includes(q) && !s.cashierName.toUpperCase().includes(q) && !s.total.includes(q)) return false
-      if (filter === 'unsynced') return s.syncState !== 'synced'
-      if (filter === 'problems') return problems.includes(s.syncState) || s.printStatus === 'failed'
+      if (filter === 'unsynced') return s.syncState !== 'synced' && s.syncState !== 'review'
+      if (filter === 'problems') return problems.includes(s.syncState) || s.printStatus === 'failed' || s.printStatus === 'printing'
       if (filter === 'refunds') return s.kind === 'refund'
       return true
     })
@@ -112,7 +112,11 @@ export function HistoryPage() {
                     )}
                   </td>
                   <td className="py-2.5 text-sm">
-                    {s.printStatus === 'failed' ? <span className="font-medium text-st-rejected">Not printed</span> : s.printCount > 0 ? <span className="text-ink-soft">Printed{s.printCount > 1 ? ` ×${s.printCount}` : ''}</span> : <span className="text-ink-soft">Not printed</span>}
+                    {s.printStatus === 'failed' || s.printStatus === 'printing' ? (
+                      <span className="font-medium text-st-rejected" title={s.lastPrintError ?? undefined}>Check printer</span>
+                    ) : (
+                      <span className="text-ink-soft">{s.printStatus === 'submitted' ? 'Sent to printer' : s.printStatus === 'printed' ? 'Printed' : 'Not printed'}</span>
+                    )}
                   </td>
                   <td className="px-5 py-2.5 text-right">
                     <Button size="sm" variant="secondary" onClick={() => setOpenId(s.id)}>

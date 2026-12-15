@@ -12,7 +12,9 @@ contextBridge.exposeInMainWorld('posBridge', {
     remove: (key) => ipcRenderer.invoke('secure:remove', key),
   },
   printer: {
-    printRaw: (target, bytes) => ipcRenderer.invoke('printer:raw', target, bytes),
+    list: () => ipcRenderer.invoke('printer:list'),
+    printSystem: (text, queueName) => ipcRenderer.invoke('printer:system', text, queueName),
+    printRaw: (target, bytes, previous) => ipcRenderer.invoke('printer:raw', target, bytes, previous),
     openDrawer: (target) => ipcRenderer.invoke('printer:drawer', target),
   },
 })

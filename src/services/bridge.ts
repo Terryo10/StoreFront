@@ -1,9 +1,13 @@
+import type { WindowsPrintJob } from '@/db/types'
+
 /**
  * Typed view of the API exposed by electron/preload.cjs through contextBridge.
  * Absent when the app runs in a plain browser (Vite dev, Playwright).
  */
 export interface PrinterTarget {
-  kind: 'mock' | 'network' | 'device'
+  kind: 'mock' | 'network' | 'device' | 'windows_raw'
+  queueName?: string
+  checkPaper?: boolean
   host?: string
   port?: number
   devicePath?: string
@@ -13,6 +17,14 @@ export interface PrintResult {
   ok: boolean
   error?: string
   detail?: string
+  submitted?: boolean
+  job?: WindowsPrintJob
+  reprint?: boolean
+}
+
+export interface InstalledPrinter {
+  name: string
+  displayName: string
 }
 
 export interface PosBridge {
@@ -25,7 +37,9 @@ export interface PosBridge {
     remove: (key: string) => Promise<void>
   }
   printer: {
-    printRaw: (target: PrinterTarget, bytes: number[]) => Promise<PrintResult>
+    list?: () => Promise<InstalledPrinter[]>
+    printSystem: (text: string, queueName?: string) => Promise<PrintResult>
+    printRaw: (target: PrinterTarget, bytes: number[], previous?: WindowsPrintJob) => Promise<PrintResult>
     openDrawer: (target: PrinterTarget) => Promise<PrintResult>
   }
 }

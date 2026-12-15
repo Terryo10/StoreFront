@@ -1,3 +1,6 @@
+import { useAuth } from '@/features/auth/auth-store'
+import { liveBuild } from '@/lib/live-build'
+import { errorMessage } from '@/lib/utils'
 import { useState } from 'react'
 import { CheckCircle2, PlugZap, XCircle } from 'lucide-react'
 import { probeServer } from '@/api'
@@ -11,6 +14,7 @@ import { useSettings } from './settings-store'
 import { useConnectivity } from '@/features/sync/connectivity-store'
 
 export function ServerConnectionForm({ compact = false }: { compact?: boolean }) {
+  const signedIn = useAuth((state) => state.session !== null)
   const settings = useSettings((s) => s.settings)!
   const save = useSettings((s) => s.save)
   const [mode, setMode] = useState<ApiMode>(settings.apiMode)
@@ -27,6 +31,10 @@ export function ServerConnectionForm({ compact = false }: { compact?: boolean })
       setError(parsed.error.issues[0].message)
       return
     }
+    if (liveBuild && signedIn && parsed.data?.replace(/\/$/, '') !== settings.apiBaseUrl) {
+      setError('Sign out before changing the server address.')
+      return
+    }
     setError(null)
     setBusy(true)
     try {
@@ -37,6 +45,8 @@ export function ServerConnectionForm({ compact = false }: { compact?: boolean })
         setResult({ ok: r.reachable, text: r.reachable ? `Reached the server (${r.detail}${r.latencyMs != null ? `, ${r.latencyMs} ms` : ''})` : `Could not reach the server: ${r.detail}` })
       }
       void useConnectivity.getState().probe()
+    } catch (err) {
+      setError(errorMessage(err, 'Could not save the connection'))
     } finally {
       setBusy(false)
     }
@@ -44,7 +54,7 @@ export function ServerConnectionForm({ compact = false }: { compact?: boolean })
 
   return (
     <div className="space-y-4">
-      <div className="space-y-1.5">
+      {!liveBuild && <div className="space-y-1.5">
         <p className="text-sm font-medium">Backend</p>
         <Segmented<ApiMode>
           label="Backend mode"
@@ -60,10 +70,10 @@ export function ServerConnectionForm({ compact = false }: { compact?: boolean })
           <p className="text-sm text-ink-soft">
             {mode === 'mock'
               ? 'Every server response is simulated on this till. Nothing leaves the device.'
-              : 'The till calls your self-hosted Laravel API. Endpoints are provisional until the backend confirms them.'}
+              : 'The till uses your self-hosted Laravel server.'}
           </p>
         )}
-      </div>
+      </div>}
 
       <Field label="Server address" htmlFor="server-url" error={error} hint={mode === 'mock' ? 'Ignored in mock mode.' : 'LAN or self-hosted address, for example http://192.168.1.10:8000'}>
         <Input id="server-url" value={url} onChange={(e) => setUrl(e.target.value)} disabled={mode === 'mock'} invalid={!!error} inputMode="url" autoComplete="off" spellCheck={false} />

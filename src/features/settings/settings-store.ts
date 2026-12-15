@@ -1,3 +1,4 @@
+import { liveBuild } from '@/lib/live-build'
 import { create } from 'zustand'
 import { configureApi } from '@/api'
 import { db } from '@/db/schema'
@@ -14,14 +15,19 @@ export const useSettings = create<SettingsState>((set, get) => ({
   load: async () => {
     const settings = await db.settings.get('app')
     if (!settings) throw new Error('Settings not initialised')
-    apply(settings)
-    set({ settings })
-    return settings
+    const loaded = liveBuild ? { ...settings, apiMode: 'live' as const, allowLineDiscounts: false } : settings
+    apply(loaded)
+    set({ settings: loaded })
+    return loaded
   },
   save: async (patch) => {
     const current = get().settings ?? (await db.settings.get('app'))
     if (!current) throw new Error('Settings not initialised')
     const next: AppSettings = { ...current, ...patch, printer: { ...current.printer, ...(patch.printer ?? {}) } }
+    if (liveBuild) {
+      next.apiMode = 'live'
+      next.allowLineDiscounts = false
+    }
     await db.settings.put(next)
     apply(next)
     set({ settings: next })

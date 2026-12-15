@@ -41,6 +41,7 @@ export function SyncPage() {
   const mode = useSettings((s) => s.settings?.apiMode)
   const { reachability, detail, syncing, lastRun, sync } = useConnectivity()
   const problems = useLive(() => db.outbox.where('status').anyOf('rejected', 'conflict').sortBy('deviceSequence'), [], [])
+  const reviewCount = useLive(() => db.sales.where('syncState').equals('review').count(), [], 0)
   const queue = useLive(() => db.outbox.where('status').anyOf('pending', 'syncing').limit(200).sortBy('deviceSequence'), [], [])
   const conflicts = useLive(() => db.conflicts.filter((c) => c.resolvedAt === null).toArray(), [], [])
   const [busy, setBusy] = useState(false)
@@ -89,6 +90,12 @@ export function SyncPage() {
             }
           >
             {snapshot.lastPushError}. Events are kept as pending. Sign out and sign in again, then retry. The till never retries 401 or 403 responses in a loop.
+          </Notice>
+        )}
+
+        {reviewCount > 0 && (
+          <Notice tone="warn" title="Paid receipts awaiting manager review">
+            {reviewCount} saved on the server. A manager can review them under Paid sale reviews in the back office. Other sales continue syncing.
           </Notice>
         )}
 
@@ -142,7 +149,7 @@ export function SyncPage() {
 
             <Panel title={`Queue (${queue.length}${queue.length === 200 ? '+' : ''})`} bodyClassName="p-0">
               {queue.length === 0 ? (
-                <p className="px-4 py-4 text-sm text-ink-soft">Everything on this till has been confirmed by the server.</p>
+                <p className="px-4 py-4 text-sm text-ink-soft">{problems.length > 0 ? 'No events are waiting to send. Review the events above.' : 'Everything on this till has been confirmed by the server.'}</p>
               ) : (
                 <table className="w-full text-sm">
                   <thead>

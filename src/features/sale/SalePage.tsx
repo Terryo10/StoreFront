@@ -1,3 +1,5 @@
+import { liveBuild } from '@/lib/live-build'
+import { syncNow } from '@/services/sync-engine'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { toast } from 'sonner'
@@ -27,6 +29,7 @@ import { QuickGrid } from './QuickGrid'
 import { ScanBar } from './ScanBar'
 import { TotalDisplay } from './TotalDisplay'
 import { useCart } from './cart-store'
+import { assertOfflineCashAllowed, prepareLivePayment } from './live-checkout'
 import { holdCart, logAudit, resumeHeld, voidCart } from './sale-service'
 
 type DialogName = null | 'pay' | 'qty' | 'discount' | 'hold' | 'held' | 'void' | 'new'
@@ -38,8 +41,10 @@ export function SalePage() {
   const navigate = useNavigate()
   const actor = actorOf(session)
   const { cart, selectedId, addProduct, step, setQty, setDiscount, voidLine, select, moveSelection } = useCart()
+  const checkingPayment = useRef(false)
   const scanRef = useRef<HTMLInputElement>(null)
   const [dialog, setDialog] = useState<DialogName>(null)
+  const [offlineCash, setOfflineCash] = useState(false)
   const [message, setMessage] = useState<{ tone: 'error' | 'ok'; text: string } | null>(null)
   const [completedId, setCompletedId] = useState<string | null>(null)
   const [completedCash, setCompletedCash] = useState(false)
@@ -162,12 +167,36 @@ export function SalePage() {
     setMessage(null)
   }
 
+  async function openPayment() {
+    if (!shift || empty || checkingPayment.current) return
+    if (!liveBuild) {
+      setDialog('pay')
+      return
+    }
+
+    checkingPayment.current = true
+    setMessage({ tone: 'ok', text: 'Checking price and stock with Laravel…' })
+    try {
+      const mode = await prepareLivePayment(shift, cart)
+      if (useCart.getState().cart !== cart) throw new Error('The cart changed. Press Pay to check it again.')
+      setOfflineCash(mode === 'offline')
+      setMessage(null)
+      setDialog('pay')
+    } catch (error) {
+      setMessage({ tone: 'error', text: errorMessage(error) })
+      focusScan()
+    } finally {
+      checkingPayment.current = false
+    }
+  }
+
   function onCompleted(sale: Sale, cash: boolean) {
     useCart.getState().reset()
     setDialog(null)
     setMessage(null)
     setCompletedCash(cash)
     setCompletedId(sale.id)
+    if (liveBuild && !offlineCash) void syncNow()
   }
 
   useHotkeys({
@@ -178,7 +207,7 @@ export function SalePage() {
     F7: () => selected && setDialog('qty'),
     F8: () => selected && setDialog('void'),
     F9: () => void requestDiscount(),
-    F10: () => !empty && setDialog('pay'),
+    F10: () => void openPayment(),
     Delete: () => selected && setDialog('void'),
   })
 
@@ -227,7 +256,7 @@ export function SalePage() {
           </div>
           <TotalDisplay totals={totals} rate={shift.exchangeRate} />
           <div className="bg-display px-4 pb-4">
-            <Button size="lg" className="h-16 w-full bg-white text-lg font-semibold text-display hover:bg-teal-tint" disabled={empty} onClick={() => setDialog('pay')}>
+            <Button size="lg" className="h-16 w-full bg-white text-lg font-semibold text-display hover:bg-teal-tint" disabled={empty} onClick={() => void openPayment()}>
               Pay US$ {formatAmount(totals.total)} <span className="ml-2 rounded bg-display/10 px-1.5 text-xs font-bold">F10</span>
             </Button>
           </div>
@@ -243,7 +272,7 @@ export function SalePage() {
           { key: 'F7', label: 'Quantity', onPress: () => setDialog('qty'), disabled: !selected },
           { key: 'F8', label: 'Void line', onPress: () => setDialog('void'), disabled: !selected, tone: 'danger' },
           { key: 'F9', label: 'Discount', onPress: () => void requestDiscount(), disabled: !selected || !canDiscount },
-          { key: 'F10', label: 'Pay', onPress: () => setDialog('pay'), disabled: empty, tone: 'primary' },
+          { key: 'F10', label: 'Pay', onPress: () => void openPayment(), disabled: empty, tone: 'primary' },
         ]}
       />
 
@@ -253,9 +282,14 @@ export function SalePage() {
         shift={shift}
         cashier={actor}
         currencies={settings.currencies}
-        beforeCommit={() => useCart.getState().flushed}
+        cashOnly={offlineCash}
+        beforeCommit={async () => {
+          await useCart.getState().flushed
+          if (useCart.getState().cart !== cart) throw new Error('The cart changed. Reopen payment.')
+          if (offlineCash) await assertOfflineCashAllowed(shift, cart)
+        }}
         onClose={() => setDialog(null)}
-        onCompleted={(sale) => void db.payments.where('saleId').equals(sale.id).toArray().then((ps) => onCompleted(sale, ps.some((p) => p.method === 'cash')))}
+        onCompleted={onCompleted}
       />
       <ReceiptDialog saleId={completedId} autoPrint={settings.autoPrint} kickDrawer={completedCash} actor={actor} onClose={() => setCompletedId(null)} />
       <QuantityDialog line={dialog === 'qty' ? selected : null} onClose={() => setDialog(null)} onSave={(q) => (selected && setQty(selected.id, q), setDialog(null))} />

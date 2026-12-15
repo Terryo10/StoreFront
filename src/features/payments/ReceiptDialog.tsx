@@ -8,9 +8,9 @@ import { StatusChip } from '@/components/ui/status-chip'
 import { db } from '@/db/schema'
 import { formatMoney } from '@/lib/currency'
 import { dec } from '@/lib/decimal'
+import { errorMessage } from '@/lib/utils'
 import { useLive } from '@/lib/use-live'
-import { useOnChange } from '@/lib/use-on-change'
-import { loadReceiptData, openCashDrawer, printReceipt, type ReceiptData } from '@/services/printer'
+import { isReceiptCopy, loadReceiptData, openCashDrawer, printReceipt, type ReceiptData } from '@/services/printer'
 import { buildReceiptModel } from '@/services/receipt-model'
 import { logAudit, type Actor } from '@/features/sale/sale-service'
 import { ReceiptView } from './ReceiptView'
@@ -19,15 +19,7 @@ import { ReceiptView } from './ReceiptView'
  * Shown only after the sale is committed. Printing happens here, after the commit,
  * so a jammed or missing printer can never lose or duplicate the sale.
  */
-export function ReceiptDialog({
-  saleId,
-  autoPrint,
-  kickDrawer,
-  actor,
-  onClose,
-  closeLabel = 'Next sale',
-  heading,
-}: {
+interface ReceiptDialogProps {
   heading?: string
   saleId: string | null
   autoPrint: boolean
@@ -35,18 +27,26 @@ export function ReceiptDialog({
   actor: Actor
   onClose: () => void
   closeLabel?: string
-}) {
+}
+
+export function ReceiptDialog(props: ReceiptDialogProps) {
+  return <ReceiptContent key={props.saleId ?? 'closed'} {...props} />
+}
+
+function ReceiptContent({
+  saleId, autoPrint, kickDrawer, actor, onClose, closeLabel = 'Next sale', heading,
+}: ReceiptDialogProps) {
   const nextRef = useRef<HTMLButtonElement>(null)
   const [data, setData] = useState<ReceiptData | null>(null)
   const [printing, setPrinting] = useState(false)
   const [printError, setPrintError] = useState<string | null>(null)
+  const [drawerError, setDrawerError] = useState<string | null>(null)
+  const [openingDrawer, setOpeningDrawer] = useState(false)
+  const drawerBusy = useRef(false)
+  const printBusy = useRef(false)
   const sale = useLive(() => (saleId ? db.sales.get(saleId) : undefined), [saleId])
   const autoDone = useRef<string | null>(null)
 
-  useOnChange(saleId, () => {
-    setData(null)
-    setPrintError(null)
-  })
   useEffect(() => {
     if (!saleId) return
     let cancelled = false
@@ -56,33 +56,62 @@ export function ReceiptDialog({
     }
   }, [saleId])
 
-  async function print(reprint: boolean) {
-    if (!saleId) return
+  async function print() {
+    if (!data || printBusy.current) return
+    printBusy.current = true
     setPrinting(true)
-    const result = await printReceipt(saleId, { reprint, openDrawer: !reprint && kickDrawer })
-    setPrinting(false)
-    if (result.ok) {
-      setPrintError(null)
-      if (reprint) {
-        await logAudit({ actorId: actor.id, actorName: actor.name, action: 'receipt.reprinted', detail: `Receipt ${data?.sale.receiptNumber}`, shiftId: data?.sale.shiftId ?? null })
-        toast.success('Receipt reprinted')
+    setPrintError(null)
+    try {
+      const result = await printReceipt(data.sale.id)
+      if (result.ok && result.reprint) {
+        await logAudit({ actorId: actor.id, actorName: actor.name, action: 'receipt.reprinted', detail: `Receipt ${data.sale.receiptNumber}`, shiftId: data.sale.shiftId })
+        toast.success(result.submitted ? 'Receipt copy sent' : 'Receipt reprinted')
       }
-    } else {
-      setPrintError(result.error ?? 'Printer error')
+      if (!result.ok) setPrintError(result.error ?? 'The printer reported an error.')
+    } catch (error) {
+      setPrintError(errorMessage(error))
+    } finally {
+      printBusy.current = false
+      setPrinting(false)
+      nextRef.current?.focus()
     }
-    nextRef.current?.focus()
+  }
+
+  async function kickCashDrawer() {
+    if (!data || drawerBusy.current) return
+    drawerBusy.current = true
+    setOpeningDrawer(true)
+    setDrawerError(null)
+    try {
+      const result = await openCashDrawer()
+      if (!result.ok) {
+        setDrawerError(result.error ?? 'Check the printer and drawer cable.')
+        return
+      }
+      await logAudit({ actorId: actor.id, actorName: actor.name, action: 'drawer.opened', detail: `Drawer command sent after receipt ${data.sale.receiptNumber}`, shiftId: data.sale.shiftId })
+    } catch (error) {
+      setDrawerError(errorMessage(error))
+    } finally {
+      drawerBusy.current = false
+      setOpeningDrawer(false)
+    }
   }
 
   useEffect(() => {
-    if (!saleId || !data || autoDone.current === saleId) return
+    if (!saleId || data?.sale.id !== saleId || autoDone.current === saleId) return
     autoDone.current = saleId
-    // Printing talks to hardware, which is exactly what effects are for; it runs once per sale.
-    // eslint-disable-next-line react-hooks/set-state-in-effect
-    if (autoPrint) void print(false)
-    else if (kickDrawer) void openCashDrawer()
+    // Electron serialises the independent drawer and raw print commands.
+    /* eslint-disable react-hooks/set-state-in-effect */
+    if (kickDrawer) void kickCashDrawer()
+    if (autoPrint) void print()
+    /* eslint-enable react-hooks/set-state-in-effect */
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [saleId, data])
 
+  const savedSale = sale ?? data?.sale
+  const failure = !printing && (printError ?? savedSale?.lastPrintError)
+  const interrupted = !printing && savedSale?.printStatus === 'printing'
+  const copy = !!savedSale && isReceiptCopy(savedSale)
   const refund = data?.sale.kind === 'refund'
   const model = data ? buildReceiptModel(data) : null
 
@@ -111,32 +140,27 @@ export function ReceiptDialog({
                 </div>
               )}
 
-              {printError ? (
-                <Notice tone="warn" title="The receipt did not print" action={<Button size="sm" variant="secondary" onClick={() => void print(false)}>Try again</Button>}>
-                  {printError}. The {refund ? 'refund' : 'sale'} is saved; you can reprint it later from History.
+              {failure || interrupted ? (
+                <Notice tone="warn" title="Check the receipt printer">
+                  {failure || 'The last print attempt was interrupted.'} The {refund ? 'refund' : 'sale'} is saved. Check for an existing copy, then reprint here or from History.
                 </Notice>
               ) : (
                 <p className="flex items-center gap-2 text-sm text-ink-soft" role="status">
                   <Printer className="size-4" />
-                  {printing ? 'Printing…' : sale && sale.printCount > 0 ? `Printed ${sale.printCount} time${sale.printCount === 1 ? '' : 's'}` : autoPrint ? 'Sending to printer…' : 'Not printed'}
+                  {printing ? 'Sending receipt…' : savedSale?.printStatus === 'submitted' ? 'Sent to printer · check for the receipt' : savedSale?.printStatus === 'printed' ? 'Printed' : 'Not printed'}
                 </p>
               )}
 
+              {drawerError && <Notice tone="warn" title="Cash drawer needs attention">{drawerError}</Notice>}
               <div className="flex flex-wrap gap-2">
-                <Button variant="secondary" disabled={printing} onClick={() => void print(!!sale && sale.printCount > 0)}>
-                  <Printer /> {sale && sale.printCount > 0 ? 'Reprint' : 'Print'}
+                <Button variant="secondary" disabled={printing} onClick={() => void print()}>
+                  <Printer /> {copy ? 'Reprint receipt' : 'Print receipt'}
                 </Button>
-                <Button
-                  variant="secondary"
-                  onClick={async () => {
-                    const r = await openCashDrawer()
-                    if (r.ok) await logAudit({ actorId: actor.id, actorName: actor.name, action: 'drawer.opened', detail: `After receipt ${data.sale.receiptNumber}`, shiftId: data.sale.shiftId })
-                    if (r.ok) toast.success('Drawer opened')
-                    else toast.error(`Drawer did not open: ${r.error}`)
-                  }}
-                >
-                  <Inbox /> Open drawer
-                </Button>
+                {kickDrawer && (
+                  <Button variant="secondary" disabled={openingDrawer} onClick={() => void kickCashDrawer()}>
+                    <Inbox /> {openingDrawer ? 'Sending drawer command…' : 'Open drawer'}
+                  </Button>
+                )}
               </div>
             </>
           ) : (

@@ -1,3 +1,4 @@
+import { liveBuild } from '@/lib/live-build'
 import { useEffect, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { HardDrive, Printer, RefreshCw } from 'lucide-react'
@@ -11,11 +12,11 @@ import type { AppSettings, PrinterSettings } from '@/db/types'
 import { dec } from '@/lib/decimal'
 import { can } from '@/lib/permissions'
 import { formatBytes, getStorageStatus, requestPersistentStorage, type StorageStatus } from '@/lib/storage'
-import { formatDateTime } from '@/lib/utils'
-import { getBridge } from '@/services/bridge'
+import { errorMessage, formatDateTime } from '@/lib/utils'
+import { getBridge, type InstalledPrinter } from '@/services/bridge'
 import { refreshCatalogue } from '@/services/catalogue'
-import { drawerKickBytes, EscPos } from '@/services/escpos'
-import { openCashDrawer } from '@/services/printer'
+import { EscPos } from '@/services/escpos'
+import { openCashDrawer, sendPrinterJob } from '@/services/printer'
 import { tokenStorageKind } from '@/services/secure-token'
 import { useAuth } from '@/features/auth/auth-store'
 import { ServerConnectionForm } from './ServerConnectionForm'
@@ -101,7 +102,7 @@ function TillPanel({ settings, save }: { settings: AppSettings; save: SaveFn }) 
         </Button>
         <div className="divide-y divide-rule border-t border-rule pt-1">
           <Toggle id="zig" checked={settings.currencies.includes('ZWG')} onChange={(v) => void save({ currencies: v ? ['USD', 'ZWG'] : ['USD'] })} label="Accept ZiG" description="Show ZiG as a tender currency at payment" />
-          <Toggle id="discounts" checked={settings.allowLineDiscounts} onChange={(v) => void save({ allowLineDiscounts: v })} label="Allow line discounts" description="Cashiers still need a supervisor to approve each one" />
+          {!liveBuild && <Toggle id="discounts" checked={settings.allowLineDiscounts} onChange={(v) => void save({ allowLineDiscounts: v })} label="Allow line discounts" description="Cashiers still need a supervisor to approve each one" />}
           <Toggle id="autoprint" checked={settings.autoPrint} onChange={(v) => void save({ autoPrint: v })} label="Print receipt automatically" />
           <Toggle id="dark" checked={settings.theme === 'dark'} onChange={(v) => void save({ theme: v ? 'dark' : 'light' })} label="Dark mode" description="For dim shops and night shifts" />
         </div>
@@ -113,35 +114,77 @@ function TillPanel({ settings, save }: { settings: AppSettings; save: SaveFn }) 
 function PrinterPanel({ settings, save }: { settings: AppSettings; save: SaveFn }) {
   const [p, setP] = useState<PrinterSettings>(settings.printer)
   const [result, setResult] = useState<string | null>(null)
+  const [platform, setPlatform] = useState<string | null>(null)
+  const [printers, setPrinters] = useState<InstalledPrinter[]>([])
+  const [busy, setBusy] = useState(false)
   const electron = !!getBridge()
+  const queues = p.kind === 'windows_raw' || p.kind === 'system'
   const update = (patch: Partial<PrinterSettings>) => setP((x) => ({ ...x, ...patch }))
 
-  async function testPrint() {
-    await save({ printer: p })
-    const bytes = new EscPos(p.widthChars).align('center').bold(true).line('Printer test').bold(false).line(settings.storeName).rule().line(new Date().toLocaleString()).feed(3).cut().toArray()
-    if (p.kind === 'mock' || !getBridge()) {
-      setResult(p.mockFailure ? 'Mock printer reported: paper out' : `Mock printer accepted ${bytes.length} bytes`)
-      return
+  async function refreshPrinters() {
+    const bridge = getBridge()
+    if (!bridge) return
+    try {
+      setPrinters(await bridge.printer.list?.() ?? [])
+    } catch (error) {
+      setResult(errorMessage(error))
     }
-    const r = await getBridge()!.printer.printRaw({ kind: p.kind, host: p.host, port: p.port, devicePath: p.devicePath }, bytes)
-    setResult(r.ok ? 'Test page sent' : `Failed: ${r.error}`)
+  }
+
+  useEffect(() => {
+    const bridge = getBridge()
+    if (!bridge) return
+    void bridge.appInfo().then((info) => setPlatform(info.platform)).catch(() => undefined)
+    void bridge.printer.list?.().then(setPrinters).catch(() => undefined)
+  }, [])
+
+  async function testPrinter(drawer: boolean) {
+    setBusy(true)
+    setResult(null)
+    try {
+      await save({ printer: p })
+      const text = ['StoreFront printer test', settings.storeName]
+      const bytes = new EscPos(p.widthChars).align('center').bold(true).line(text[0]).bold(false).line(text[1]).feed(3).cut().toArray()
+      const outcome = drawer ? await openCashDrawer() : await sendPrinterJob(p, bytes, text)
+      setResult(outcome.ok ? (outcome.detail ?? 'Test sent') : (outcome.error ?? 'Printer error'))
+    } catch (error) {
+      setResult(errorMessage(error))
+    } finally {
+      setBusy(false)
+    }
   }
 
   return (
     <Panel title="Receipt printer">
       <div className="space-y-3">
-        {!electron && <Notice tone="info" title="Browser mode uses the mock printer">Real ESC/POS printing needs the desktop app (Electron).</Notice>}
+        {!electron && <Notice tone="info" title="Receipt printer needs the desktop app">Real ESC/POS printing needs the desktop app (Electron).</Notice>}
         <Segmented<PrinterSettings['kind']>
           label="Printer connection"
           value={p.kind}
           onChange={(kind) => update({ kind })}
           className="w-full"
           options={[
-            { value: 'mock', label: 'Mock' },
-            { value: 'network', label: 'Network (port 9100)' },
-            { value: 'device', label: 'USB or serial' },
+            { value: 'mock', label: liveBuild ? 'Unconfigured' : 'Mock' },
+            ...((platform === 'win32' || p.kind === 'windows_raw') ? [{ value: 'windows_raw' as const, label: 'Windows receipt printer' }] : []),
+            { value: 'system', label: 'System printer' },
+            { value: 'network', label: 'Network ESC/POS' },
+            { value: 'device', label: 'Direct port' },
           ]}
         />
+        {queues && (
+          <div className="flex items-end gap-2">
+            <div className="flex-1">
+              <Field label="Windows or system print queue" htmlFor="pr-queue" hint={p.kind === 'windows_raw' ? 'Choose the installed queue for your ESC/POS thermal printer and drawer.' : 'Choose a queue for automatic printing, or leave the print dialog enabled.'}>
+                <select id="pr-queue" value={p.queueName ?? ''} onChange={(e) => update({ queueName: e.target.value })} className="min-h-11 w-full rounded-md border border-rule-strong bg-surface px-3">
+                  <option value="">{p.kind === 'windows_raw' ? 'Choose a printer' : 'Ask at print time'}</option>
+                  {p.queueName && !printers.some(({ name }) => name === p.queueName) && <option value={p.queueName}>{p.queueName} (unavailable)</option>}
+                  {printers.map(({ name, displayName }) => <option key={name} value={name}>{displayName || name}</option>)}
+                </select>
+              </Field>
+            </div>
+            <Button variant="secondary" onClick={() => void refreshPrinters()} disabled={!electron || busy}><RefreshCw /> Refresh</Button>
+          </div>
+        )}
         {p.kind === 'network' && (
           <div className="grid grid-cols-[1fr_110px] gap-3">
             <Field label="Printer IP address" htmlFor="pr-host">
@@ -152,8 +195,9 @@ function PrinterPanel({ settings, save }: { settings: AppSettings; save: SaveFn 
             </Field>
           </div>
         )}
+        {p.kind === 'network' && <Toggle id="printer-paper-status" checked={p.checkPaper ?? false} onChange={(checkPaper) => update({ checkPaper })} label="Check paper before printing" description="Enable for printers that return ESC/POS paper status over TCP." />}
         {p.kind === 'device' && (
-          <Field label="Device path" htmlFor="pr-dev" hint="Windows: \\.\COM3 or a shared printer path. Linux: /dev/usb/lp0">
+          <Field label="Device path" htmlFor="pr-dev" hint="For a serial or parallel port such as COM3, or a device such as /dev/usb/lp0. For USB printers on Windows, use Windows receipt printer.">
             <Input id="pr-dev" value={p.devicePath} onChange={(e) => update({ devicePath: e.target.value })} spellCheck={false} />
           </Field>
         )}
@@ -164,23 +208,16 @@ function PrinterPanel({ settings, save }: { settings: AppSettings; save: SaveFn 
             <option value={48}>80 mm condensed (48 characters)</option>
           </select>
         </Field>
-        {p.kind === 'mock' && <Toggle id="mock-fail" checked={p.mockFailure} onChange={(v) => update({ mockFailure: v })} label="Simulate printer failure" description="Use this to check that sales survive a jammed printer" />}
+        {!liveBuild && p.kind === 'mock' && <Toggle id="mock-fail" checked={p.mockFailure} onChange={(v) => update({ mockFailure: v })} label="Simulate printer failure" description="Use this to check that sales survive a jammed printer" />}
         <div className="flex flex-wrap gap-2">
           <Button variant="secondary" onClick={() => void save({ printer: p }).then(() => toast.success('Printer saved'))}>
             Save printer
           </Button>
-          <Button variant="secondary" onClick={() => void testPrint()}>
+          <Button variant="secondary" onClick={() => void testPrinter(false)} disabled={busy}>
             <Printer /> Test print
           </Button>
-          <Button
-            variant="secondary"
-            onClick={async () => {
-              await save({ printer: p })
-              const r = await openCashDrawer()
-              setResult(r.ok ? (r.detail ?? 'Drawer opened') : `Drawer failed: ${r.error}`)
-            }}
-          >
-            Open drawer
+          <Button variant="secondary" onClick={() => void testPrinter(true)} disabled={busy || p.kind === 'system'}>
+            Test drawer
           </Button>
         </div>
         {result && (
@@ -188,7 +225,7 @@ function PrinterPanel({ settings, save }: { settings: AppSettings; save: SaveFn 
             {result}
           </p>
         )}
-        <p className="text-xs text-ink-soft">Drawer kick command: ESC p 0 ({drawerKickBytes().length} bytes), sent through the printer.</p>
+        {p.kind === 'system' && <p className="text-xs text-ink-soft">For a drawer connected to the thermal printer, choose Windows receipt printer or a direct ESC/POS connection.</p>}
       </div>
     </Panel>
   )

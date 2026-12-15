@@ -2,11 +2,20 @@
 const { app, BrowserWindow, ipcMain, safeStorage, Menu, shell } = require('electron')
 const path = require('node:path')
 const fs = require('node:fs')
-const net = require('node:net')
+const { sendNetwork } = require('./network-printer.cjs')
+const { sendWindowsPrinter } = require('./windows-printer.cjs')
 const { pathToFileURL } = require('node:url')
 
 const DEV_URL = process.env.VITE_DEV_SERVER_URL
 const isDev = !!DEV_URL
+
+const live = process.env.STOREFRONT_LIVE === '1' || require('../package.json').storefrontLive === true
+if (live) {
+  app.setName('StoreFront Till')
+  const profile = app.commandLine.getSwitchValue('user-data-dir') || path.join(app.getPath('appData'), 'StoreFront Till')
+  fs.mkdirSync(profile, { recursive: true })
+  app.setPath('userData', profile)
+}
 
 // One till app per machine: a second instance would fight over IndexedDB and the printer.
 if (!app.requestSingleInstanceLock()) {
@@ -22,7 +31,7 @@ function createWindow() {
     minWidth: 1024,
     minHeight: 640,
     backgroundColor: '#eceeed',
-    title: 'Till',
+    title: 'StoreFront Till',
     show: false,
     autoHideMenuBar: true,
     webPreferences: {
@@ -39,6 +48,11 @@ function createWindow() {
   Menu.setApplicationMenu(null)
   win.once('ready-to-show', () => win.show())
 
+  win.webContents.session.setPermissionRequestHandler((contents, permission, callback, details) => {
+    const localPermission = ['local-network-access', 'local-network', 'loopback-network'].includes(permission)
+    callback(contents === win?.webContents && isAppPage(details.requestingUrl || contents.getURL()) && localPermission)
+  })
+
   if (isDev) {
     win.loadURL(DEV_URL)
     win.webContents.on('before-input-event', (event, input) => {
@@ -50,7 +64,7 @@ function createWindow() {
 
   // Never navigate the till window away from the app; open external links in the OS browser.
   win.webContents.on('will-navigate', (e, url) => {
-    const allowed = isDev ? url.startsWith(DEV_URL) : url.startsWith(APP_FILE_URL)
+    const allowed = isAppPage(url)
     if (!allowed) e.preventDefault()
   })
   win.webContents.setWindowOpenHandler(({ url }) => {
@@ -77,11 +91,20 @@ app.on('window-all-closed', () => {
 
 /* ---------- IPC: only the till's own page may call these ---------- */
 
-const APP_FILE_URL = pathToFileURL(path.join(__dirname, '..', 'dist') + path.sep).href
+const APP_FILE_URL = pathToFileURL(path.join(__dirname, '..', 'dist', 'index.html')).href
+
+function isAppPage(url) {
+  if (!url) return false
+  if (!isDev) return url.split('#')[0] === APP_FILE_URL
+  try {
+    return new URL(url).origin === new URL(DEV_URL).origin
+  } catch {
+    return false
+  }
+}
 
 function trustedSender(event) {
-  const url = event.senderFrame?.url ?? ''
-  return isDev ? url.startsWith(DEV_URL) : url.startsWith(APP_FILE_URL)
+  return event.sender === win?.webContents && isAppPage(event.senderFrame?.url)
 }
 
 function handle(channel, fn) {
@@ -124,30 +147,6 @@ handle('secure:remove', (key) => {
 
 /* ---------- ESC/POS printing ---------- */
 
-const PRINT_TIMEOUT_MS = 6000
-
-function sendNetwork(host, port, bytes) {
-  return new Promise((resolve) => {
-    const socket = new net.Socket()
-    let settled = false
-    const done = (result) => {
-      if (settled) return
-      settled = true
-      socket.destroy()
-      resolve(result)
-    }
-    socket.setTimeout(PRINT_TIMEOUT_MS)
-    socket.once('timeout', () => done({ ok: false, error: `Printer at ${host}:${port} did not respond` }))
-    socket.once('error', (err) => done({ ok: false, error: `Printer at ${host}:${port}: ${err.message}` }))
-    socket.connect(port, host, () => {
-      socket.write(Buffer.from(bytes), (err) => {
-        if (err) return done({ ok: false, error: err.message })
-        socket.end(() => done({ ok: true, detail: `Sent ${bytes.length} bytes to ${host}:${port}` }))
-      })
-    })
-  })
-}
-
 // The renderer chooses the target, so only printer-like devices are accepted. Anything else
 // would let a compromised page write arbitrary files or reach arbitrary LAN services.
 const DEVICE_PATTERNS = [/^\/dev\/usb\/lp\d+$/, /^\/dev\/lp\d+$/, /^\/dev\/tty(USB|ACM|S)\d+$/, /^\/dev\/cu\.[\w.-]+$/, /^(\\\\\.\\)?(COM|LPT)\d+$/i]
@@ -160,12 +159,25 @@ function sendDevice(devicePath, bytes) {
   }
   return new Promise((resolve) => {
     // r+ never creates or truncates a file, so only an existing device node can be written.
+    let expired = false
+    const timeout = setTimeout(() => {
+      expired = true
+      resolve({ ok: false, error: 'The printer device timed out. Check for a receipt before retrying.' })
+    }, 6000)
     fs.open(devicePath, 'r+', (openErr, fd) => {
-      if (openErr) return resolve({ ok: false, error: `Could not open ${devicePath}: ${openErr.message}` })
-      fs.write(fd, Buffer.from(bytes), (err) => {
+      if (expired) {
+        if (!openErr) fs.close(fd, () => {})
+        return
+      }
+      if (openErr) {
+        clearTimeout(timeout)
+        return resolve({ ok: false, error: `Could not open ${devicePath}: ${openErr.message}` })
+      }
+      fs.write(fd, Buffer.from(bytes), (err, written) => {
+        clearTimeout(timeout)
         fs.close(fd, () => {})
-        if (err) resolve({ ok: false, error: `Could not write to ${devicePath}: ${err.message}` })
-        else resolve({ ok: true, detail: `Sent ${bytes.length} bytes to ${devicePath}` })
+        if (err || written !== bytes.length) resolve({ ok: false, error: err?.message ?? 'The printer accepted only part of the job.' })
+        else resolve({ ok: true, submitted: true, detail: `Sent ${written} bytes to ${devicePath}` })
       })
     })
   })
@@ -185,9 +197,26 @@ function validateBytes(bytes) {
   }
 }
 
-async function dispatch(target, bytes) {
+async function installedPrinters() {
+  return (await win.webContents.getPrintersAsync()).map(({ name, displayName }) => ({ name, displayName }))
+}
+
+handle('printer:list', () => installedPrinters())
+
+async function dispatch(target, bytes, { previous, drawer = false } = {}) {
   validateBytes(bytes)
   if (!target || typeof target !== 'object') return { ok: false, error: 'No printer configured' }
+  if (target.kind === 'windows_raw') {
+    if (process.platform !== 'win32') return { ok: false, error: 'Windows receipt queues require the Windows desktop app.' }
+    const printers = await installedPrinters()
+    if (!printers.some(({ name }) => name === target.queueName)) return { ok: false, error: 'Select an installed Windows receipt printer in Settings.' }
+    if (previous && (!Number.isInteger(previous.id) || previous.id < 1 || previous.id > 0xffffffff
+      || typeof previous.document !== 'string' || !/^StoreFront receipt [0-9a-f-]{36}$/.test(previous.document))) {
+      return { ok: false, error: 'The previous receipt job could not be identified. Check the Windows print queue before reprinting.' }
+    }
+    const installedPrevious = previous && printers.some(({ name }) => name === previous.queue) ? previous : undefined
+    return sendWindowsPrinter(target.queueName, bytes, { previous: installedPrevious, drawer })
+  }
   if (target.kind === 'network') {
     const host = String(target.host ?? '').trim()
     const port = Number(target.port) || 9100
@@ -196,30 +225,59 @@ async function dispatch(target, bytes) {
     if (!Number.isInteger(port) || port < RAW_PRINT_PORTS.min || port > RAW_PRINT_PORTS.max) {
       return { ok: false, error: `Port ${port} is not a raw printing port (use ${RAW_PRINT_PORTS.min} to ${RAW_PRINT_PORTS.max})` }
     }
-    return sendNetwork(host, port, bytes)
+    return sendNetwork(host, port, bytes, { checkPaper: !drawer && target.checkPaper === true })
   }
   if (target.kind === 'device') {
     if (!target.devicePath) return { ok: false, error: 'Printer device path is missing' }
     return sendDevice(String(target.devicePath), bytes)
   }
+  if (live) return { ok: false, error: 'Configure a physical receipt printer' }
   return mockPrint(bytes)
 }
 
-handle('printer:raw', async (target, bytes) => {
+// Keep hardware writes and drawer pulses in the same order across receipt screens.
+let printerQueue = Promise.resolve()
+function queuePrinterAction(action) {
+  const result = printerQueue.then(action)
+  printerQueue = result.catch(() => {})
+  return result
+}
+
+handle('printer:system', async (text, queueName) => {
+  if (queueName && !(await installedPrinters()).some(({ name }) => name === queueName)) {
+    return { ok: false, error: 'The saved printer is no longer installed. Select a printer in Settings.' }
+  }
+  if (typeof text !== 'string' || text.length > 20000) return { ok: false, error: 'Invalid receipt text' }
+  const printWindow = new BrowserWindow({ show: false, parent: win, webPreferences: { sandbox: true } })
+  const escaped = text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
+  const html = `<!doctype html><meta charset="utf-8"><style>@page{margin:2mm}body{margin:0}pre{white-space:pre-wrap;font:9pt monospace}</style><pre>${escaped}</pre>`
   try {
-    return await dispatch(target, bytes)
-  } catch (err) {
-    return { ok: false, error: err instanceof Error ? err.message : String(err) }
+    await printWindow.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`)
+    return await new Promise((resolve) => {
+      printWindow.webContents.print({ silent: !!queueName, deviceName: queueName || undefined, printBackground: false, margins: { marginType: 'none' } }, (success, error) => {
+        resolve(success ? { ok: true, submitted: true, detail: 'Sent to the system print queue' } : { ok: false, error: error || 'Print cancelled' })
+      })
+    })
+  } finally {
+    if (!printWindow.isDestroyed()) printWindow.destroy()
   }
 })
 
-handle('printer:drawer', async (target) => {
+handle('printer:raw', (target, bytes, previous) => queuePrinterAction(async () => {
   try {
-    return await dispatch(target, [0x1b, 0x70, 0x00, 0x19, 0xfa])
+    return await dispatch(target, bytes, { previous })
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) }
   }
-})
+}))
+
+handle('printer:drawer', (target) => queuePrinterAction(async () => {
+  try {
+    return await dispatch(target, [0x1b, 0x70, 0x00, 0x19, 0xfa], { drawer: true })
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) }
+  }
+}))
 
 handle('app:info', () => ({
   version: app.getVersion(),

@@ -1,4 +1,6 @@
-const DEVICE_KEY = 'pos.deviceId'
+import { liveBuild } from './live-build'
+
+export const DEVICE_KEY = liveBuild ? 'storefront.live.deviceId' : 'pos.deviceId'
 
 export function createId(): string {
   return crypto.randomUUID()

@@ -1,4 +1,4 @@
-import { ApiError, pushEvents } from '@/api'
+import { ApiError, fetchResolvedSaleReviews, getApiConfig, isUnavailableStatus, pushEvents } from '@/api'
 import type { SyncPushRequest, SyncResult } from '@/api/types'
 import { db } from '@/db/schema'
 import type { ConflictRecord, OutboxEvent, SyncState } from '@/db/types'
@@ -26,7 +26,7 @@ export interface SyncRunResult {
   acknowledged: number
   rejected: number
   conflicts: number
-  stoppedReason: null | 'auth' | 'network' | 'server' | 'nothing_due' | 'blocked'
+  stoppedReason: null | 'auth' | 'network' | 'unavailable' | 'server' | 'nothing_due' | 'blocked'
   error: string | null
 }
 
@@ -80,8 +80,20 @@ async function run({ manual = false }: { manual?: boolean }): Promise<SyncRunRes
 
 async function nextBatch(ignoreBackoff: boolean): Promise<OutboxEvent[]> {
   const now = new Date().toISOString()
-  const pending = await db.outbox.where('[status+deviceSequence]').between(['pending', 0], ['pending', Infinity]).toArray()
-  return pending.filter((e) => ignoreBackoff || !e.nextAttemptAt || e.nextAttemptAt <= now).slice(0, MAX_BATCH)
+  const due = (event: OutboxEvent) => ignoreBackoff || !event.nextAttemptAt || event.nextAttemptAt <= now
+  if (getApiConfig().mode === 'mock') {
+    const pending = await db.outbox.where('[status+deviceSequence]').between(['pending', 0], ['pending', Infinity]).toArray()
+    return pending.filter(due).slice(0, MAX_BATCH)
+  }
+
+  // Laravel requires an unbroken sequence. A later sale must wait for an earlier one in backoff or review.
+  const unresolved = await db.outbox.where('status').anyOf('pending', 'syncing', 'rejected', 'conflict').sortBy('deviceSequence')
+  const batch: OutboxEvent[] = []
+  for (const event of unresolved) {
+    if (batch.length === MAX_BATCH || event.status !== 'pending' || !due(event)) break
+    batch.push(event)
+  }
+  return batch
 }
 
 function toWire(ev: OutboxEvent): SyncPushRequest['events'][number] {
@@ -153,7 +165,11 @@ async function pushBatch(batch: OutboxEvent[]): Promise<SyncRunResult> {
             acknowledgedAt: now,
             updatedAt: now,
           })
-          await setEntitySyncState(ev, 'synced', null)
+          if (r.review && !r.review.resolved) {
+            await setEntitySyncState(ev, 'review', r.review.message)
+          } else {
+            await setEntitySyncState(ev, 'synced', null)
+          }
           continue
         }
         const { code, message } = errorParts(r.error)
@@ -167,6 +183,7 @@ async function pushBatch(batch: OutboxEvent[]): Promise<SyncRunResult> {
         }
       }
       if (result.acknowledged > 0) {
+        if (getApiConfig().mode === 'live') await requeuePreviouslyBlockedEvents(now)
         await db.syncMetadata.update('device', { lastSuccessfulPushAt: now, lastPushError: null, authBlocked: false })
       }
     })
@@ -214,7 +231,8 @@ async function handleBatchFailure(batch: OutboxEvent[], err: unknown, result: Sy
 
   if (apiErr.status === 401 || apiErr.status === 403) return { ...result, stoppedReason: 'auth', error: apiErr.message }
   if (apiErr.status === 409 || apiErr.status === 422 || apiErr.status === 400) return { ...result, stoppedReason: 'server', error: apiErr.message }
-  return { ...result, stoppedReason: apiErr.status === 0 ? 'network' : 'server', error: apiErr.message }
+  if (apiErr.status === 0) return { ...result, stoppedReason: 'network', error: apiErr.message }
+  return { ...result, stoppedReason: isUnavailableStatus(apiErr.status) ? 'unavailable' : 'server', error: apiErr.message }
 }
 
 async function markConflict(ev: OutboxEvent, attemptCount: number, code: string, message: string, now: string) {
@@ -247,6 +265,30 @@ async function setEntitySyncState(ev: OutboxEvent, state: SyncState, error: stri
     case 'stocktakes':
       if (state === 'synced') await db.stocktakes.update(ev.entityId, { status: 'submitted', serverState: 'server-acknowledged' })
       break
+  }
+}
+
+async function requeuePreviouslyBlockedEvents(now: string): Promise<void> {
+  const blocked = await db.outbox.where('status').equals('conflict')
+    .filter((event) => event.lastErrorCode === 'conflict' && event.lastError === 'Sync the earlier events for this till first.').toArray()
+  for (const event of blocked) {
+    await db.outbox.update(event.id, { status: 'pending', nextAttemptAt: null, updatedAt: now })
+    await setEntitySyncState(event, 'pending', null)
+    await db.conflicts.where('outboxEventId').equals(event.id).filter((conflict) => conflict.resolvedAt === null)
+      .modify({ resolvedAt: now, resolution: 'requeued' })
+  }
+}
+
+export async function refreshSaleReviews(): Promise<void> {
+  if (getApiConfig().mode !== 'live') return
+  const session = await db.session.get('session')
+  if (!session) return
+  const sales = await db.sales.where('syncState').equals('review').filter((sale) => sale.cashierId === session.userId).toArray()
+  for (let start = 0; start < sales.length; start += 50) {
+    const batch = sales.slice(start, start + 50)
+    const resolved = new Set(await fetchResolvedSaleReviews(batch.map((sale) => sale.outboxEventId)))
+    await db.sales.bulkUpdate(batch.filter((sale) => resolved.has(sale.outboxEventId))
+      .map((sale) => ({ key: sale.id, changes: { syncState: 'synced', syncError: null } })))
   }
 }
 

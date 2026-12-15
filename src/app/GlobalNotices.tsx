@@ -26,7 +26,7 @@ export function GlobalNotices() {
   if (snapshot?.authBlocked) {
     notices.push(
       <Notice key="auth" tone="danger" title="Syncing is paused: the server refused this till's sign-in" action={<Link className="self-center font-semibold underline" to="/sync">Review</Link>}>
-        Sales keep saving on this till. Sign out and back in, then retry from the Sync screen.
+        {mode === 'live' ? 'Previously saved sales stay on this till. Sign in again before taking offline cash.' : 'Sales keep saving on this till. Sign out and back in, then retry from the Sync screen.'}
       </Notice>,
     )
   }

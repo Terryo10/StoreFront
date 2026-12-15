@@ -6,10 +6,11 @@ import type { Role } from '@/lib/permissions'
  * local:     committed to IndexedDB, not yet sent.
  * pending:   sent at least once, no acknowledgement yet (or waiting to retry).
  * synced:    the server acknowledged this exact event id.
+ * review:    the server saved this paid sale; a manager must review the stock posting.
  * rejected:  the server refused the event (kept, never dropped).
  * conflict:  the server returned 409 for the event (kept, needs resolution).
  */
-export type SyncState = 'local' | 'pending' | 'synced' | 'rejected' | 'conflict'
+export type SyncState = 'local' | 'pending' | 'synced' | 'review' | 'rejected' | 'conflict'
 
 export type DataSource = 'demo-seed' | 'server'
 
@@ -96,7 +97,13 @@ export interface Payment {
 }
 
 export type SaleKind = 'sale' | 'refund'
-export type PrintStatus = 'not_printed' | 'printed' | 'failed'
+export type PrintStatus = 'not_printed' | 'printing' | 'submitted' | 'printed' | 'failed'
+
+export interface WindowsPrintJob {
+  queue: string
+  id: number
+  document: string
+}
 
 /** What the customer receipt is denominated in. Stored even when a currency is hidden on the paper. */
 export type ReceiptCurrency = 'USD' | 'ZiG' | 'SPLIT'
@@ -139,6 +146,7 @@ export interface Sale {
   printStatus: PrintStatus
   printCount: number
   lastPrintError: string | null
+  lastWindowsPrintJob?: WindowsPrintJob
   /** Reserved for a future fiscal device integration. Always null until one is wired. */
   fiscal: Record<string, unknown> | null
 }
@@ -295,6 +303,7 @@ export interface SyncMetadata {
 export type ApiMode = 'mock' | 'live'
 
 export interface AppSettings {
+  register?: { businessId: string; branchId: string }
   id: 'app'
   apiMode: ApiMode
   apiBaseUrl: string
@@ -315,7 +324,9 @@ export interface AppSettings {
 }
 
 export interface PrinterSettings {
-  kind: 'mock' | 'network' | 'device'
+  kind: 'mock' | 'network' | 'device' | 'system' | 'windows_raw'
+  queueName?: string
+  checkPaper?: boolean
   host: string
   port: number
   devicePath: string
@@ -333,6 +344,7 @@ export interface LocalSession {
   /** Mock tokens only. Real Sanctum tokens live in Electron safeStorage or in memory. */
   mockToken: string | null
   loggedInAt: string
+  expiresAt?: string
 }
 
 export interface AuditEntry {

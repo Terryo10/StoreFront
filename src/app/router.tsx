@@ -1,3 +1,4 @@
+import { liveBuild } from '@/lib/live-build'
 import type { ReactNode } from 'react'
 import { Navigate, Route, Routes, useLocation } from 'react-router-dom'
 import { useAuth } from '@/features/auth/auth-store'
@@ -56,10 +57,10 @@ export function AppRouter() {
         <Route path="/shift/open" element={<RequirePermission permission="shift.manage"><OpenShiftPage /></RequirePermission>} />
         <Route path="/shift/close" element={<RequirePermission permission="shift.manage"><CloseShiftPage /></RequirePermission>} />
         <Route path="/sale" element={<RequirePermission permission="sale.ring"><RequireShift><SalePage /></RequireShift></RequirePermission>} />
-        <Route path="/returns" element={<RequirePermission permission="refund.create"><RequireShift><ReturnsPage /></RequireShift></RequirePermission>} />
+        {!liveBuild && <Route path="/returns" element={<RequirePermission permission="refund.create"><RequireShift><ReturnsPage /></RequireShift></RequirePermission>} />}
         <Route path="/history" element={<RequirePermission permission="sale.ring"><HistoryPage /></RequirePermission>} />
-        <Route path="/count" element={<RequirePermission permission="count.perform"><CountListPage /></RequirePermission>} />
-        <Route path="/count/:stocktakeId" element={<RequirePermission permission="count.perform"><CountScreen /></RequirePermission>} />
+        {!liveBuild && <Route path="/count" element={<RequirePermission permission="count.perform"><CountListPage /></RequirePermission>} />}
+        {!liveBuild && <Route path="/count/:stocktakeId" element={<RequirePermission permission="count.perform"><CountScreen /></RequirePermission>} />}
         <Route path="/sync" element={<SyncPage />} />
         <Route path="/settings" element={<SettingsPage />} />
       </Route>

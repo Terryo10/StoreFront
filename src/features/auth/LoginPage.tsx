@@ -1,3 +1,4 @@
+import { liveBuild } from '@/lib/live-build'
 import { useEffect, useRef, useState } from 'react'
 import { Navigate, useNavigate } from 'react-router-dom'
 import { ChevronDown, LogIn } from 'lucide-react'
@@ -24,7 +25,7 @@ export function LoginPage() {
   const [errors, setErrors] = useState<Record<string, string>>({})
   const [formError, setFormError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
-  const [showServer, setShowServer] = useState(false)
+  const [showServer, setShowServer] = useState(liveBuild)
   const [tokenNote, setTokenNote] = useState<string | null>(null)
 
   useEffect(() => {
@@ -111,7 +112,7 @@ export function LoginPage() {
             <div>
               <h2 className="text-[15px] font-semibold">Laravel server</h2>
               <p className="mt-0.5 break-all text-sm text-ink-soft">{settings.apiBaseUrl}</p>
-              <p className="mt-2 text-sm text-ink-soft">Sign-in uses a Sanctum token from POST /api/v1/auth/login. That endpoint is assumed and may not exist on the server yet.</p>
+              <p className="mt-2 text-sm text-ink-soft">Use your Laravel staff account. The till downloads your catalogue after signing in.</p>
             </div>
           )}
 

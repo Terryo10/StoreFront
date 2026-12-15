@@ -20,7 +20,9 @@ import type {
   SyncMetadata,
 } from './types'
 
-export const DB_NAME = 'zw_pos'
+import { liveBuild } from '@/lib/live-build'
+
+export const DB_NAME = liveBuild ? 'storefront_live' : 'zw_pos'
 
 export class PosDB extends Dexie {
   products!: DexieTable<Product, 'id'>

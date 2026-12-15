@@ -1,4 +1,5 @@
-import { defaultTillCode, getOrCreateDeviceId } from '@/lib/ids'
+import { liveBuild } from '@/lib/live-build'
+import { defaultTillCode, DEVICE_KEY, getOrCreateDeviceId } from '@/lib/ids'
 import { money } from '@/lib/decimal'
 import { db, DEFAULT_PRICE_LIST } from './schema'
 import type { AppSettings, Barcode, PriceListEntry, Product, Stocktake, SyncMetadata } from './types'
@@ -116,19 +117,19 @@ export function generateCatalogue(count = 1000) {
 export function defaultSettings(deviceId: string): AppSettings {
   return {
     id: 'app',
-    apiMode: import.meta.env.VITE_API_MODE === 'live' ? 'live' : 'mock',
+    apiMode: liveBuild || import.meta.env.VITE_API_MODE === 'live' ? 'live' : 'mock',
     apiBaseUrl: import.meta.env.VITE_API_BASE_URL || 'http://127.0.0.1:8000',
     tillCode: defaultTillCode(deviceId),
-    storeName: 'Demo store, Harare',
+    storeName: liveBuild ? 'StoreFront' : 'Demo store, Harare',
     currencies: ['USD', 'ZWG'],
     defaultExchangeRate: import.meta.env.VITE_DEFAULT_ZWG_RATE || '26.80',
     zigRoundingStep: '0.05',
-    allowLineDiscounts: true,
+    allowLineDiscounts: !liveBuild,
     scannerSuffix: 'Enter',
     scannerMinLength: 4,
     scannerMaxInterKeyMs: 35,
-    printer: { kind: 'mock', host: '192.168.1.50', port: 9100, devicePath: '', widthChars: 42, mockFailure: false },
-    autoPrint: true,
+    printer: { kind: liveBuild ? 'system' : 'mock', host: '192.168.1.50', port: 9100, devicePath: '', widthChars: 42, mockFailure: false },
+    autoPrint: !liveBuild,
     theme: 'light',
     seedVersion: 0,
   }
@@ -160,7 +161,7 @@ export async function ensureBaseline(): Promise<void> {
     } else if (meta.deviceId !== deviceId) {
       // IndexedDB is authoritative: restore the localStorage mirror instead of forking the device id.
       try {
-        localStorage.setItem('pos.deviceId', meta.deviceId)
+        localStorage.setItem(DEVICE_KEY, meta.deviceId)
       } catch {
         /* storage blocked */
       }
